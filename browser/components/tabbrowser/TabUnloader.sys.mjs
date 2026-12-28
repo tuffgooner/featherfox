@@ -12,8 +12,21 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const lazy = XPCOMUtils.declareLazy({
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
+  unloadIdleEnabled: {
+    pref: "browser.tabs.unloadIdle.enabled",
+    default: false,
+    onUpdate: () => TabUnloader.updateIdleTimer(),
+  },
+  unloadIdleAfterMinutes: {
+    pref: "browser.tabs.unloadIdle.afterMinutes",
+    default: 30,
+  },
 });
+
+const IDLE_CHECK_INTERVAL_MS = 60000;
 
 // If there are only this many or fewer tabs open, just sort by weight, and close
 // the lowest tab. Otherwise, do a more intensive compuation that determines the
@@ -166,6 +179,24 @@ export var TabUnloader = {
       Ci.nsIAvailableMemoryWatcherBase
     );
     watcher.registerTabUnloader(this);
+    this.updateIdleTimer();
+  },
+
+  updateIdleTimer() {
+    if (!lazy.unloadIdleEnabled) {
+      this._idleTimer?.cancel();
+      this._idleTimer = null;
+      return;
+    }
+    if (this._idleTimer) {
+      return;
+    }
+    this._idleTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    this._idleTimer.initWithCallback(
+      () => this.unloadIdleTabs().catch(console.error),
+      IDLE_CHECK_INTERVAL_MS,
+      Ci.nsITimer.TYPE_REPEATING_SLACK_LOW_PRIORITY
+    );
   },
 
   isDiscardable(tab) {
@@ -195,9 +226,13 @@ export var TabUnloader = {
     }
 
     this._isUnloading = true;
-    const isTabUnloaded =
-      await this.unloadLeastRecentlyUsedTab(minInactiveDuration);
-    this._isUnloading = false;
+    let isTabUnloaded = false;
+    try {
+      isTabUnloaded =
+        await this.unloadLeastRecentlyUsedTab(minInactiveDuration);
+    } finally {
+      this._isUnloading = false;
+    }
 
     watcher.onUnloadAttemptCompleted(
       isTabUnloaded ? Cr.NS_OK : Cr.NS_ERROR_NOT_AVAILABLE
@@ -344,11 +379,84 @@ export var TabUnloader = {
     return false;
   },
 
+  /**
+   * Discard every tab that has not been used for a while, regardless of how
+   * much memory is available. Unlike unloading on low memory, this leaves
+   * pinned tabs, tabs of the active split view and tabs holding form data
+   * alone.
+   *
+   * @param {number} [minInactiveDuration] in milliseconds
+   * @returns {Promise<number>} the number of discarded tabs
+   */
+  async unloadIdleTabs(
+    minInactiveDuration = Math.max(1, lazy.unloadIdleAfterMinutes) * 60000
+  ) {
+    if (this._isUnloading) {
+      return 0;
+    }
+
+    this._isUnloading = true;
+    let count = 0;
+    try {
+      for (let tabInfo of await this.getSortedTabs(minInactiveDuration)) {
+        let { tab, gBrowser } = tabInfo;
+        if (!this.isIdleDiscardable(tabInfo, minInactiveDuration)) {
+          continue;
+        }
+        await gBrowser.prepareDiscardBrowser(tab);
+        // The tab may have been used, moved or closed during the flush.
+        if (
+          this.isIdleDiscardable(tabInfo, minInactiveDuration) &&
+          !tabHasFormData(tab) &&
+          gBrowser.discardBrowser(tab)
+        ) {
+          tab.updateLastUnloadedByTabUnloader();
+          count++;
+        }
+      }
+    } finally {
+      this._isUnloading = false;
+    }
+    return count;
+  },
+
+  isIdleDiscardable({ tab, gBrowser }, minInactiveDuration) {
+    if (
+      !tab.isConnected ||
+      tab.closing ||
+      tab.documentGlobal.gBrowser != gBrowser ||
+      tab.pinned ||
+      gBrowser.activeSplitView?.tabs.includes(tab) ||
+      Date.now() - tab.lastAccessed < minInactiveDuration
+    ) {
+      return false;
+    }
+    let weight = determineTabBaseWeight({ tab }, DefaultTabUnloaderMethods);
+    return weight != -1 && weight < NEVER_DISCARD;
+  },
+
   QueryInterface: ChromeUtils.generateQI([
     "nsIObserver",
     "nsISupportsWeakReference",
   ]),
 };
+
+/**
+ * Whether session store collected form data the user entered in any frame of
+ * the tab. Passwords and custom editors are not collected.
+ *
+ * @param {MozTabbrowserTab} tab
+ * @returns {boolean}
+ */
+function tabHasFormData(tab) {
+  let hasData = formdata =>
+    !!formdata &&
+    (!!formdata.id ||
+      !!formdata.xpath ||
+      !!formdata.innerHTML ||
+      !!formdata.children?.some(hasData));
+  return hasData(JSON.parse(lazy.SessionStore.getTabState(tab)).formdata);
+}
 
 /**
  * Determine the base weight of the tab without accounting for resource use.

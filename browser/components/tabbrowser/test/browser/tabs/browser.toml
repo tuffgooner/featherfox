@@ -19,6 +19,8 @@ prefs = [
 ["browser_TabUnloader.js"]
 support-files = ["file_webrtc.html"]
 
+["browser_TabUnloader_idle.js"]
+
 ["browser_addAdjacentNewTab.js"]
 tags = "vertical-tabs"
 

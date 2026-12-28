@@ -1297,6 +1297,11 @@ pref("security.allow_parent_unrestricted_js_loads", false);
 // this value (in milliseconds).
 pref("browser.tabs.min_inactive_duration_before_unload", 600000);
 
+// Unload tabs that were not used for a number of minutes, even when there is
+// plenty of memory available.
+pref("browser.tabs.unloadIdle.enabled", false);
+pref("browser.tabs.unloadIdle.afterMinutes", 30);
+
 // Does middleclick paste of clipboard to new tab button
 #ifdef UNIX_BUT_NOT_MAC
 pref("browser.tabs.searchclipboardfor.middleclick", true);

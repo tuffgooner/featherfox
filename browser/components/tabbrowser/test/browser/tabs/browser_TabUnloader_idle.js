@@ -21,10 +21,19 @@ function typeInto(browsingContext, value) {
   });
 }
 
+add_setup(async function () {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.unloadIdle.enabled", true]],
+  });
+});
+
 add_task(async function test_idle_tabs_are_unloaded_selectively() {
   let initialTab = gBrowser.selectedTab;
   let plain = await addBackgroundTab("<p>plain");
   let untouchedForm = await addBackgroundTab("<input id=a>");
+  let scriptedForm = await addBackgroundTab(
+    "<input id=a><script>a.value = 'set by the page'</script>"
+  );
   let typedForm = await addBackgroundTab("<input id=a>");
   let framedForm = await addBackgroundTab("<iframe srcdoc='<input id=a>'>");
   let pinned = await addBackgroundTab("<p>pinned");
@@ -42,15 +51,54 @@ add_task(async function test_idle_tabs_are_unloaded_selectively() {
     "Recently used tabs are not unloaded"
   );
 
-  is(await TabUnloader.unloadIdleTabs(0), 2, "Two tabs are unloaded");
+  is(await TabUnloader.unloadIdleTabs(0), 3, "Three tabs are unloaded");
   ok(!plain.linkedPanel, "A plain tab is unloaded");
   ok(!untouchedForm.linkedPanel, "A tab with an untouched form is unloaded");
+  ok(!scriptedForm.linkedPanel, "A tab whose page fills a form is unloaded");
   ok(typedForm.linkedPanel, "A tab with typed text is kept");
   ok(framedForm.linkedPanel, "A tab with typed text in a frame is kept");
   ok(pinned.linkedPanel, "A pinned tab is kept");
   ok(initialTab.linkedPanel, "The selected tab is kept");
 
-  for (let tab of [plain, untouchedForm, typedForm, framedForm, pinned]) {
+  for (let tab of [
+    plain,
+    untouchedForm,
+    scriptedForm,
+    typedForm,
+    framedForm,
+    pinned,
+  ]) {
+    BrowserTestUtils.removeTab(tab);
+  }
+});
+
+add_task(async function test_edits_session_store_misses_are_kept() {
+  for (let html of [
+    "<div contenteditable>",
+    "<input type=password>",
+    "<input autocomplete=off>",
+    "<iframe srcdoc='<div contenteditable>'>",
+  ]) {
+    let tab = await BrowserTestUtils.openNewForegroundTab(
+      gBrowser,
+      PAGE + encodeURIComponent(html)
+    );
+    let { browsingContext } = tab.linkedBrowser;
+    let target = browsingContext.children[0] ?? browsingContext;
+    await SpecialPowers.spawn(target, [], () => {
+      content.document.querySelector("[contenteditable], input").focus();
+    });
+    await BrowserTestUtils.synthesizeKey("a", {}, target);
+    await TestUtils.waitForCondition(
+      () =>
+        target.currentWindowGlobal.getExistingActor("UnsavedEdits")
+          ?.hasUnrestorableEdits,
+      `The edit is reported for ${html}`
+    );
+    await BrowserTestUtils.switchTab(gBrowser, gBrowser.tabs[0]);
+
+    is(await TabUnloader.unloadIdleTabs(0), 0, "No tab is unloaded");
+    ok(tab.linkedPanel, `A tab with an edit is kept for ${html}`);
     BrowserTestUtils.removeTab(tab);
   }
 });
@@ -71,12 +119,27 @@ add_task(async function test_active_split_view_is_kept() {
   splitView.close();
 });
 
-add_task(async function test_timer_follows_pref() {
+add_task(async function test_memory_is_minimized_after_unloading() {
   await SpecialPowers.pushPrefEnv({
-    set: [["browser.tabs.unloadIdle.enabled", true]],
+    set: [["browser.tabs.unloadIdle.minimizeMemory", true]],
   });
+  let tab = await addBackgroundTab("<p>plain");
+  let minimized = TestUtils.topicObserved(
+    "memory-pressure",
+    (_, data) => data == "heap-minimize"
+  );
+  await TabUnloader.checkIdle(0);
+  await minimized;
+  ok(!tab.linkedPanel, "The tab is unloaded and memory is minimized");
+  BrowserTestUtils.removeTab(tab);
+  await SpecialPowers.popPrefEnv();
+});
+
+add_task(async function test_timer_follows_pref() {
   TabUnloader.updateIdleTimer();
   ok(TabUnloader._idleTimer, "The timer runs while the feature is enabled");
-  await SpecialPowers.popPrefEnv();
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.unloadIdle.enabled", false]],
+  });
   ok(!TabUnloader._idleTimer, "The timer stops when the feature is disabled");
 });

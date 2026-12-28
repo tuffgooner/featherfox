@@ -31,6 +31,8 @@ MOZ_SRC_FILES += [
     "TabMetrics.sys.mjs",
     "TabsList.sys.mjs",
     "TabUnloader.sys.mjs",
+    "UnsavedEditsChild.sys.mjs",
+    "UnsavedEditsParent.sys.mjs",
 ]
 
 TESTING_JS_MODULES += [

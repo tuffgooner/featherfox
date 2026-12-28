@@ -1125,6 +1125,25 @@ let JSWINDOWACTORS = {
     allFrames: true,
     safeForUntrustedWebProcess: true,
   },
+
+  UnsavedEdits: {
+    parent: {
+      esModuleURI:
+        "moz-src:///browser/components/tabbrowser/UnsavedEditsParent.sys.mjs",
+    },
+    child: {
+      esModuleURI:
+        "moz-src:///browser/components/tabbrowser/UnsavedEditsChild.sys.mjs",
+      events: {
+        input: { capture: true, mozSystemGroup: true },
+      },
+    },
+
+    allFrames: true,
+    safeForUntrustedWebProcess: true,
+    messageManagerGroups: ["browsers"],
+    enablePreference: "browser.tabs.unloadIdle.enabled",
+  },
 };
 
 export let DesktopActorRegistry = {

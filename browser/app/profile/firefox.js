@@ -1301,6 +1301,7 @@ pref("browser.tabs.min_inactive_duration_before_unload", 600000);
 // plenty of memory available.
 pref("browser.tabs.unloadIdle.enabled", false);
 pref("browser.tabs.unloadIdle.afterMinutes", 30);
+pref("browser.tabs.unloadIdle.minimizeMemory", false);
 
 // Does middleclick paste of clipboard to new tab button
 #ifdef UNIX_BUT_NOT_MAC

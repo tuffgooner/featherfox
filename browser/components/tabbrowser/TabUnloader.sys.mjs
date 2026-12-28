@@ -12,13 +12,17 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const lazy = XPCOMUtils.declareLazy({
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-  SessionStore:
-    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
+  TabStateCache:
+    "moz-src:///browser/components/sessionstore/TabStateCache.sys.mjs",
   webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
   unloadIdleEnabled: {
     pref: "browser.tabs.unloadIdle.enabled",
     default: false,
     onUpdate: () => TabUnloader.updateIdleTimer(),
+  },
+  unloadIdleMinimizesMemory: {
+    pref: "browser.tabs.unloadIdle.minimizeMemory",
+    default: false,
   },
   unloadIdleAfterMinutes: {
     pref: "browser.tabs.unloadIdle.afterMinutes",
@@ -26,7 +30,10 @@ const lazy = XPCOMUtils.declareLazy({
   },
 });
 
-const IDLE_CHECK_INTERVAL_MS = 60000;
+const IDLE_CHECK_INTERVAL_MS = 30000;
+
+// How long the user has to be away before memory is minimized.
+const USER_IDLE_MS = 60000;
 
 // If there are only this many or fewer tabs open, just sort by weight, and close
 // the lowest tab. Otherwise, do a more intensive compuation that determines the
@@ -55,6 +62,8 @@ let criteriaTypes = [
 // Indicies into the criteriaTypes lists.
 let CRITERIA_METHOD = 0;
 let CRITERIA_WEIGHT = 1;
+
+/** @import { UnsavedEditsParent } from "./UnsavedEditsParent.sys.mjs" */
 
 /**
  * This is an object that supplies methods that determine details about
@@ -193,11 +202,37 @@ export var TabUnloader = {
     }
     this._idleTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
     this._idleTimer.initWithCallback(
-      () => this.unloadIdleTabs().catch(console.error),
+      () => this.checkIdle().catch(console.error),
       IDLE_CHECK_INTERVAL_MS,
       Ci.nsITimer.TYPE_REPEATING_SLACK_LOW_PRIORITY
     );
   },
+
+  /**
+   * Unload idle tabs, then release caches and collect garbage in all processes
+   * if that freed something to collect, or once each time the user goes away.
+   *
+   * @param {number} [minInactiveDuration] in milliseconds
+   */
+  async checkIdle(minInactiveDuration) {
+    let count = await this.unloadIdleTabs(minInactiveDuration);
+    if (!lazy.unloadIdleMinimizesMemory) {
+      return;
+    }
+    let { idleTime } = Cc["@mozilla.org/widget/useridleservice;1"].getService(
+      Ci.nsIUserIdleService
+    );
+    let isNewlyIdle =
+      idleTime >= USER_IDLE_MS && Date.now() - idleTime > this._lastMinimized;
+    if (count || isNewlyIdle) {
+      this._lastMinimized = Date.now();
+      Cc["@mozilla.org/memory-reporter-manager;1"]
+        .getService(Ci.nsIMemoryReporterManager)
+        .minimizeMemoryUsage(() => {});
+    }
+  },
+
+  _lastMinimized: 0,
 
   isDiscardable(tab) {
     if (!("weight" in tab)) {
@@ -382,8 +417,8 @@ export var TabUnloader = {
   /**
    * Discard every tab that has not been used for a while, regardless of how
    * much memory is available. Unlike unloading on low memory, this leaves
-   * pinned tabs, tabs of the active split view and tabs holding form data
-   * alone.
+   * pinned tabs, tabs of the active split view, tabs playing muted media and
+   * tabs holding text the user entered alone.
    *
    * @param {number} [minInactiveDuration] in milliseconds
    * @returns {Promise<number>} the number of discarded tabs
@@ -391,11 +426,13 @@ export var TabUnloader = {
   async unloadIdleTabs(
     minInactiveDuration = Math.max(1, lazy.unloadIdleAfterMinutes) * 60000
   ) {
-    if (this._isUnloading) {
+    // This doesn't use _isUnloading: flushing a tab whose process hangs never
+    // finishes, and must not block unloading on low memory.
+    if (this._isUnloadingIdle) {
       return 0;
     }
 
-    this._isUnloading = true;
+    this._isUnloadingIdle = true;
     let count = 0;
     try {
       for (let tabInfo of await this.getSortedTabs(minInactiveDuration)) {
@@ -407,7 +444,6 @@ export var TabUnloader = {
         // The tab may have been used, moved or closed during the flush.
         if (
           this.isIdleDiscardable(tabInfo, minInactiveDuration) &&
-          !tabHasFormData(tab) &&
           gBrowser.discardBrowser(tab)
         ) {
           tab.updateLastUnloadedByTabUnloader();
@@ -415,7 +451,7 @@ export var TabUnloader = {
         }
       }
     } finally {
-      this._isUnloading = false;
+      this._isUnloadingIdle = false;
     }
     return count;
   },
@@ -424,7 +460,7 @@ export var TabUnloader = {
     if (
       !tab.isConnected ||
       tab.closing ||
-      tab.documentGlobal.gBrowser != gBrowser ||
+      tab.documentGlobal?.gBrowser != gBrowser ||
       tab.pinned ||
       gBrowser.activeSplitView?.tabs.includes(tab) ||
       Date.now() - tab.lastAccessed < minInactiveDuration
@@ -432,7 +468,13 @@ export var TabUnloader = {
       return false;
     }
     let weight = determineTabBaseWeight({ tab }, DefaultTabUnloaderMethods);
-    return weight != -1 && weight < NEVER_DISCARD;
+    return (
+      weight != -1 &&
+      weight < NEVER_DISCARD &&
+      // soundPlaying is false for a muted tab.
+      !tab.linkedBrowser.browsingContext?.mediaController?.isPlaying &&
+      !hasUnsavedEdits(tab)
+    );
   },
 
   QueryInterface: ChromeUtils.generateQI([
@@ -443,7 +485,8 @@ export var TabUnloader = {
 
 /**
  * Whether session store collected form data the user entered in any frame of
- * the tab. Passwords and custom editors are not collected.
+ * the tab. This reads the cache because getTabState leaves out form data
+ * depending on browser.sessionstore.privacy_level.
  *
  * @param {MozTabbrowserTab} tab
  * @returns {boolean}
@@ -455,7 +498,32 @@ function tabHasFormData(tab) {
       !!formdata.xpath ||
       !!formdata.innerHTML ||
       !!formdata.children?.some(hasData));
-  return hasData(JSON.parse(lazy.SessionStore.getTabState(tab)).formdata);
+  return hasData(lazy.TabStateCache.get(tab.permanentKey)?.formdata);
+}
+
+/**
+ * Whether the tab holds something the user entered. Edits session store
+ * restores only count while they are in the form, so that a page is not kept
+ * for a form it filled in itself or for a message that was sent.
+ *
+ * @param {MozTabbrowserTab} tab
+ * @returns {boolean}
+ */
+function hasUnsavedEdits(tab) {
+  let contexts =
+    tab.linkedBrowser.browsingContext?.getAllBrowsingContextsInSubtree() ?? [];
+  let actors = contexts.map(context => {
+    let { currentWindowGlobal } = /** @type {CanonicalBrowsingContext} */ (
+      context
+    );
+    return /** @type {?UnsavedEditsParent} */ (
+      currentWindowGlobal?.getExistingActor("UnsavedEdits")
+    );
+  });
+  return (
+    actors.some(actor => actor?.hasUnrestorableEdits) ||
+    (actors.some(actor => actor?.hasRestorableEdits) && tabHasFormData(tab))
+  );
 }
 
 /**

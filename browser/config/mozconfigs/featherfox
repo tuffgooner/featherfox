@@ -1,0 +1,14 @@
+# Featherfox: the low-memory build, installable next to Firefox.
+ac_add_options --enable-application=browser
+ac_add_options --with-branding=browser/branding/featherfox
+ac_add_options --with-app-basename=Featherfox
+ac_add_options --with-app-name=featherfox
+export MOZ_APP_REMOTINGNAME=featherfox
+
+ac_add_options --enable-optimize
+ac_add_options --enable-release
+ac_add_options --disable-debug
+ac_add_options --disable-tests
+ac_add_options --disable-default-browser-agent
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-featherfox

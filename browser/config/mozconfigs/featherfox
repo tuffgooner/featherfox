@@ -11,4 +11,7 @@ ac_add_options --disable-debug
 ac_add_options --disable-tests
 ac_add_options --disable-default-browser-agent
 
+# Ship the Visual C++ runtime, so that Featherfox starts on PCs without it.
+ac_add_options --with-redist
+
 mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-featherfox
